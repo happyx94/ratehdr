@@ -1,0 +1,455 @@
+package ratehdr
+
+import (
+	"net/http"
+	"reflect"
+	"testing"
+	"time"
+)
+
+var now = time.Date(2026, 12, 22, 2, 15, 0, 0, time.UTC)
+
+func hdr(kv ...string) http.Header {
+	h := http.Header{}
+	for i := 0; i < len(kv); i += 2 {
+		h.Add(kv[i], kv[i+1])
+	}
+	return h
+}
+
+func lim(name string, kind Kind, s Scheme, limit, remaining int64, reset time.Time, window time.Duration) Limit {
+	return Limit{Name: name, Kind: kind, Scheme: s, Limit: limit, Remaining: remaining, Used: -1, Reset: reset, Window: window}
+}
+
+func after(d time.Duration) time.Time { return now.Add(d) }
+
+func TestParseProviders(t *testing.T) {
+	tests := []struct {
+		name   string
+		h      http.Header
+		source Scheme
+		limits []Limit
+		ra     time.Duration
+		hasRA  bool
+	}{
+		{
+			// Sample values from https://developers.openai.com/api/docs/guides/rate-limits
+			name: "openai",
+			h: hdr(
+				"Retry-After", "56",
+				"x-ratelimit-limit-requests", "60",
+				"x-ratelimit-limit-tokens", "150000",
+				"x-ratelimit-remaining-requests", "59",
+				"x-ratelimit-remaining-tokens", "149984",
+				"x-ratelimit-reset-requests", "1s",
+				"x-ratelimit-reset-tokens", "6m0s",
+				"x-ratelimit-limit-project-tokens", "60000",
+				"x-ratelimit-remaining-project-tokens", "57000",
+				"x-ratelimit-reset-project-tokens", "3s",
+				"x-request-id", "req_123",
+			),
+			source: RetryAfter | OpenAI,
+			limits: []Limit{
+				lim("project-tokens", Tokens, OpenAI, 60000, 57000, after(3*time.Second), 0),
+				lim("requests", Requests, OpenAI, 60, 59, after(time.Second), 0),
+				lim("tokens", Tokens, OpenAI, 150000, 149984, after(6*time.Minute), 0),
+			},
+			ra: 56 * time.Second, hasRA: true,
+		},
+		{
+			// https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota
+			name: "azure openai",
+			h: hdr(
+				"x-ratelimit-limit-requests", "60",
+				"x-ratelimit-limit-tokens", "150000",
+				"x-ratelimit-remaining-requests", "59",
+				"x-ratelimit-remaining-tokens", "149984",
+				"x-ratelimit-reset-requests", "10",
+				"x-ratelimit-reset-tokens", "300",
+				"retry-after-ms", "2000",
+			),
+			source: RetryAfter | OpenAI,
+			limits: []Limit{
+				lim("requests", Requests, OpenAI, 60, 59, after(10*time.Second), 0),
+				lim("tokens", Tokens, OpenAI, 150000, 149984, after(300*time.Second), 0),
+			},
+			ra: 2 * time.Second, hasRA: true,
+		},
+		{
+			// https://console.groq.com/docs/rate-limits
+			name: "groq",
+			h: hdr(
+				"retry-after", "2",
+				"x-ratelimit-limit-requests", "14400",
+				"x-ratelimit-limit-tokens", "18000",
+				"x-ratelimit-remaining-requests", "14370",
+				"x-ratelimit-remaining-tokens", "17997",
+				"x-ratelimit-reset-requests", "2m59.56s",
+				"x-ratelimit-reset-tokens", "7.66s",
+			),
+			source: RetryAfter | OpenAI,
+			limits: []Limit{
+				lim("requests", Requests, OpenAI, 14400, 14370, after(2*time.Minute+59560*time.Millisecond), 0),
+				lim("tokens", Tokens, OpenAI, 18000, 17997, after(7660*time.Millisecond), 0),
+			},
+			ra: 2 * time.Second, hasRA: true,
+		},
+		{
+			// Mistral names carry the window and send no reset.
+			// https://docs.mistral.ai/resources/known-limitations
+			name: "mistral",
+			h: hdr(
+				"x-ratelimit-limit-tokens-minute", "625000",
+				"x-ratelimit-remaining-tokens-minute", "624988",
+				"x-ratelimit-tokens-query-cost", "12",
+				"x-ratelimit-limit-req-minute", "125",
+				"x-ratelimit-limit-ocr-pages-minute", "1000",
+				"x-ratelimit-remaining-ocr-pages-minute", "998",
+			),
+			source: OpenAI,
+			limits: []Limit{
+				lim("ocr-pages-minute", Kind("ocr_pages"), OpenAI, 1000, 998, time.Time{}, time.Minute),
+				lim("req-minute", Requests, OpenAI, 125, -1, time.Time{}, time.Minute),
+				lim("tokens-minute", Tokens, OpenAI, 625000, 624988, time.Time{}, time.Minute),
+			},
+		},
+		{
+			// https://platform.claude.com/docs/en/api/rate-limits
+			name: "anthropic",
+			h: hdr(
+				"retry-after", "30",
+				"anthropic-ratelimit-requests-limit", "50",
+				"anthropic-ratelimit-requests-remaining", "0",
+				"anthropic-ratelimit-requests-reset", "2026-12-22T02:15:30Z",
+				"anthropic-ratelimit-tokens-limit", "120000",
+				"anthropic-ratelimit-tokens-remaining", "90000",
+				"anthropic-ratelimit-tokens-reset", "2026-12-22T02:15:12Z",
+				"anthropic-ratelimit-input-tokens-limit", "100000",
+				"anthropic-ratelimit-input-tokens-remaining", "80000",
+				"anthropic-ratelimit-input-tokens-reset", "2026-12-22T02:15:12Z",
+				"anthropic-ratelimit-output-tokens-limit", "20000",
+				"anthropic-ratelimit-output-tokens-remaining", "10000",
+				"anthropic-ratelimit-output-tokens-reset", "2026-12-22T02:15:06.5Z",
+				"anthropic-priority-input-tokens-limit", "5000",
+				"anthropic-priority-input-tokens-remaining", "5000",
+				"anthropic-priority-input-tokens-reset", "2026-12-22T02:16:00Z",
+				"anthropic-ratelimit-unified-reset", "1790000000",
+				"anthropic-organization-id", "org-1",
+				"request-id", "req_1",
+			),
+			source: RetryAfter | Anthropic,
+			limits: []Limit{
+				lim("input-tokens", InputTokens, Anthropic, 100000, 80000, after(12*time.Second), 0),
+				lim("output-tokens", OutputTokens, Anthropic, 20000, 10000, after(6500*time.Millisecond), 0),
+				lim("priority-input-tokens", InputTokens, Anthropic, 5000, 5000, after(time.Minute), 0),
+				lim("requests", Requests, Anthropic, 50, 0, after(30*time.Second), 0),
+				lim("tokens", Tokens, Anthropic, 120000, 90000, after(12*time.Second), 0),
+			},
+			ra: 30 * time.Second, hasRA: true,
+		},
+		{
+			// https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api
+			name: "github",
+			h: hdr(
+				"X-RateLimit-Limit", "5000",
+				"X-RateLimit-Remaining", "0",
+				"X-RateLimit-Used", "5000",
+				"X-RateLimit-Reset", "1797906600", // 2026-12-22T02:30:00Z
+				"X-RateLimit-Resource", "core",
+			),
+			source: XRateLimit,
+			limits: []Limit{{
+				Name: "core", Kind: Requests, Scheme: XRateLimit,
+				Limit: 5000, Remaining: 0, Used: 5000, Reset: after(15 * time.Minute),
+			}},
+		},
+		{
+			// Reset in Unix milliseconds.
+			// https://openrouter.ai/docs/api-reference/limits
+			name: "openrouter",
+			h: hdr(
+				"X-RateLimit-Limit", "20",
+				"X-RateLimit-Remaining", "0",
+				"X-RateLimit-Reset", "1797905760000", // 2026-12-22T02:16:00Z
+			),
+			source: XRateLimit,
+			limits: []Limit{lim("default", Requests, XRateLimit, 20, 0, after(time.Minute), 0)},
+		},
+		{
+			// Drafts 08-11 parameters, as sent by Cloudflare.
+			// https://developers.cloudflare.com/fundamentals/api/reference/limits/
+			name: "cloudflare",
+			h: hdr(
+				"Ratelimit", `"default";r=50;t=30`,
+				"Ratelimit-Policy", `"default";q=100;w=60`,
+			),
+			source: IETF,
+			limits: []Limit{lim("default", Requests, IETF, 100, 50, after(30*time.Second), time.Minute)},
+		},
+		{
+			// draft-ietf-httpapi-ratelimit-headers-12 examples.
+			name: "ietf draft 12",
+			h: hdr(
+				"RateLimit-Policy", `burst;q=100;w=60,"daily";q=1000;w=86400`,
+				"RateLimit", `default;a=50;w=30, DAILY;a=0;w=3600;c=1`,
+			),
+			source: IETF,
+			limits: []Limit{
+				lim("burst", Requests, IETF, 100, -1, time.Time{}, time.Minute),
+				lim("daily", Requests, IETF, 1000, 0, after(time.Hour), 24*time.Hour),
+				lim("default", Requests, IETF, -1, 50, after(30*time.Second), 0),
+			},
+		},
+		{
+			name: "ietf quota unit and partition key",
+			h: hdr(
+				"RateLimit-Policy", `"bytes";q=1048576;qu="content-bytes";w=60;pk=:dXNlcjE=:`,
+				"RateLimit", `"bytes";a=1024;pk=:dXNlcjE=:`,
+			),
+			source: IETF,
+			limits: []Limit{lim("bytes", Kind("content_bytes"), IETF, 1048576, 1024, time.Time{}, time.Minute)},
+		},
+		{
+			// draft-ietf-httpapi-ratelimit-headers-06 example.
+			name: "ietf legacy trio",
+			h: hdr(
+				"RateLimit-Limit", "10",
+				"RateLimit-Remaining", "1",
+				"RateLimit-Reset", "7",
+			),
+			source: IETFLegacy,
+			limits: []Limit{lim("default", Requests, IETFLegacy, 10, 1, after(7*time.Second), 0)},
+		},
+		{
+			name: "ietf legacy with policy in limit",
+			h: hdr(
+				"RateLimit-Limit", "100, 100;w=60, 1000;w=3600",
+				"RateLimit-Remaining", "0",
+				"RateLimit-Reset", "42",
+			),
+			source: IETFLegacy,
+			limits: []Limit{lim("default", Requests, IETFLegacy, 100, 0, after(42*time.Second), time.Minute)},
+		},
+		{
+			name:   "nothing",
+			h:      hdr("Content-Type", "application/json"),
+			source: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := Parse(tt.h, now)
+			if got.Source != tt.source {
+				t.Errorf("Source = %v, want %v", got.Source, tt.source)
+			}
+			if got.HasRetryAfter != tt.hasRA || got.RetryAfter != tt.ra {
+				t.Errorf("RetryAfter = %v,%v want %v,%v", got.RetryAfter, got.HasRetryAfter, tt.ra, tt.hasRA)
+			}
+			if len(got.Limits) != len(tt.limits) {
+				t.Fatalf("got %d limits, want %d:\n%+v", len(got.Limits), len(tt.limits), got.Limits)
+			}
+			for i := range tt.limits {
+				g, w := got.Limits[i], tt.limits[i]
+				if !g.Reset.Equal(w.Reset) {
+					t.Errorf("limit %d Reset = %v, want %v", i, g.Reset, w.Reset)
+				}
+				g.Reset, w.Reset = time.Time{}, time.Time{}
+				if !reflect.DeepEqual(g, w) {
+					t.Errorf("limit %d =\n %+v\nwant\n %+v", i, g, w)
+				}
+			}
+		})
+	}
+}
+
+func TestResetHeuristic(t *testing.T) {
+	tests := []struct {
+		in   string
+		want time.Time
+		ok   bool
+	}{
+		{"0", now, true},
+		{"30", after(30 * time.Second), true},
+		{"59.70", after(59700 * time.Millisecond), true},
+		{"999999999", after(999999999 * time.Second), true}, // just under the epoch threshold
+		{"1797906600", time.Unix(1797906600, 0), true},
+		{"1797906600.5", time.Unix(1797906600, 5e8), true},
+		{"1797906600000", time.UnixMilli(1797906600000), true},
+		{"20ms", after(20 * time.Millisecond), true},
+		{"1h2m3.5s", after(time.Hour + 2*time.Minute + 3500*time.Millisecond), true},
+		{"2026-12-22T02:15:30Z", after(30 * time.Second), true},
+		{"2026-12-21T18:15:30-08:00", after(30 * time.Second), true},
+		{"Tue, 22 Dec 2026 02:16:00 GMT", after(time.Minute), true},
+		{"-5", time.Time{}, false},
+		{"-5s", time.Time{}, false},
+		{"1e9", time.Time{}, false},
+		{"soon", time.Time{}, false},
+		{"", time.Time{}, false},
+		{"99999999999999999999", time.Time{}, false},
+	}
+	for _, tt := range tests {
+		got, ok := parseReset(tt.in, now)
+		if ok != tt.ok || !got.Equal(tt.want) {
+			t.Errorf("parseReset(%q) = %v,%v want %v,%v", tt.in, got, ok, tt.want, tt.ok)
+		}
+	}
+}
+
+func TestRetryAfter(t *testing.T) {
+	tests := []struct {
+		name string
+		h    http.Header
+		want time.Duration
+		ok   bool
+	}{
+		{"seconds", hdr("Retry-After", "120"), 2 * time.Minute, true},
+		{"zero", hdr("Retry-After", "0"), 0, true},
+		{"fraction", hdr("Retry-After", "1.5"), 1500 * time.Millisecond, true},
+		{"http date", hdr("Retry-After", "Tue, 22 Dec 2026 02:15:15 GMT"), 15 * time.Second, true},
+		{"date in past", hdr("Retry-After", "Wed, 21 Oct 2015 07:28:00 GMT"), 0, true},
+		{"ms wins", hdr("Retry-After", "1", "retry-after-ms", "750"), 750 * time.Millisecond, true},
+		{"bad ms falls back", hdr("Retry-After", "3", "retry-after-ms", "x"), 3 * time.Second, true},
+		{"lowercase", http.Header{"retry-after": {"4"}}, 4 * time.Second, true},
+		{"negative", hdr("Retry-After", "-1"), 0, false},
+		{"garbage", hdr("Retry-After", "later"), 0, false},
+		{"empty", hdr("Retry-After", ""), 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			info := Parse(tt.h, now)
+			if info.HasRetryAfter != tt.ok || info.RetryAfter != tt.want {
+				t.Errorf("got %v,%v want %v,%v", info.RetryAfter, info.HasRetryAfter, tt.want, tt.ok)
+			}
+			if tt.ok != info.Source.Has(RetryAfter) {
+				t.Errorf("Source = %v", info.Source)
+			}
+		})
+	}
+}
+
+func TestWaitFor(t *testing.T) {
+	tests := []struct {
+		name string
+		h    http.Header
+		want time.Duration
+		ok   bool
+	}{
+		{"retry-after wins", hdr("Retry-After", "5", "x-ratelimit-remaining-requests", "0", "x-ratelimit-reset-requests", "1m"), 5 * time.Second, true},
+		{"latest exhausted reset", hdr(
+			"x-ratelimit-remaining-requests", "0", "x-ratelimit-reset-requests", "10s",
+			"x-ratelimit-remaining-tokens", "0", "x-ratelimit-reset-tokens", "20s",
+		), 20 * time.Second, true},
+		{"only exhausted counts", hdr(
+			"x-ratelimit-remaining-requests", "0", "x-ratelimit-reset-requests", "10s",
+			"x-ratelimit-remaining-tokens", "500", "x-ratelimit-reset-tokens", "5m",
+		), 10 * time.Second, true},
+		{"reset in past", hdr("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1797900000"), 0, true},
+		{"not exhausted", hdr("x-ratelimit-remaining-requests", "3", "x-ratelimit-reset-requests", "10s"), 0, false},
+		{"exhausted, no reset", hdr("x-ratelimit-remaining-tokens-minute", "0"), 0, false},
+		{"reset-after", hdr("X-RateLimit-Remaining", "0", "X-RateLimit-Reset", "1797906600", "X-RateLimit-Reset-After", "2.5"), 2500 * time.Millisecond, true},
+		{"ietf", hdr("RateLimit", `"x";a=0;w=9`), 9 * time.Second, true},
+		{"none", hdr(), 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := Parse(tt.h, now).WaitFor()
+			if got != tt.want || ok != tt.ok {
+				t.Errorf("WaitFor = %v,%v want %v,%v", got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}
+
+func TestIETFMalformedIgnored(t *testing.T) {
+	for _, v := range []string{
+		`"a";r=1,`,
+		`"a";r=1 "b";r=2`,
+		`10;w=1`, // draft-06 style policy item, not a token or string
+		`"unterminated;r=1`,
+		`(inner list);r=1`,
+		`"a";R=1`,
+	} {
+		info := Parse(hdr("RateLimit", v), now)
+		if len(info.Limits) != 0 {
+			t.Errorf("RateLimit %q: got %+v, want nothing", v, info.Limits)
+		}
+	}
+	// Empty identifiers are skipped.
+	if info := Parse(hdr("RateLimit-Policy", `"";q=0`, "RateLimit", `"";a=1`), now); len(info.Limits) != 0 {
+		t.Errorf("empty id: got %+v", info.Limits)
+	}
+	// Missing required parameter skips only that item.
+	info := Parse(hdr("RateLimit", `"a";w=1, "b";a=2`), now)
+	if len(info.Limits) != 1 || info.Limits[0].Name != "b" {
+		t.Errorf("got %+v", info.Limits)
+	}
+}
+
+func TestIETFMultipleFieldLines(t *testing.T) {
+	h := hdr("RateLimit", `"a";a=1`, "RateLimit", `"b";a=2`)
+	info := Parse(h, now)
+	if len(info.Limits) != 2 {
+		t.Fatalf("got %+v", info.Limits)
+	}
+}
+
+func TestCountParsing(t *testing.T) {
+	for in, want := range map[string]int64{"5": 5, " 7 ": 7, "100.0": 100, "1.5": -1, "-3": -1, "abc": -1} {
+		if got := parseCount(in); got != want {
+			t.Errorf("parseCount(%q) = %d, want %d", in, got, want)
+		}
+	}
+}
+
+func TestKindOf(t *testing.T) {
+	for in, want := range map[string]Kind{
+		"requests":               Requests,
+		"req-minute":             Requests,
+		"tokens":                 Tokens,
+		"tokens_usage_based":     Tokens,
+		"project-tokens":         Tokens,
+		"input-tokens":           InputTokens,
+		"priority-output-tokens": OutputTokens,
+		"fast-input-tokens":      InputTokens,
+		"content-bytes":          Kind("content_bytes"),
+		"images":                 Kind("images"),
+	} {
+		if got := kindOf(in); got != want {
+			t.Errorf("kindOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestSchemeString(t *testing.T) {
+	if s := (RetryAfter | Anthropic).String(); s != "retry-after|anthropic" {
+		t.Errorf("got %q", s)
+	}
+	if s := Scheme(0).String(); s != "none" {
+		t.Errorf("got %q", s)
+	}
+	if Scheme(0).Has(0) {
+		t.Error("Has(0) should be false")
+	}
+}
+
+func TestFind(t *testing.T) {
+	info := Parse(hdr("x-ratelimit-remaining-tokens", "9", "x-ratelimit-remaining-requests", "1"), now)
+	l, ok := info.Find(Tokens)
+	if !ok || l.Remaining != 9 {
+		t.Errorf("Find(Tokens) = %+v,%v", l, ok)
+	}
+	if _, ok := info.Find(InputTokens); ok {
+		t.Error("Find(InputTokens) should miss")
+	}
+}
+
+func TestEmptyValuesSkipped(t *testing.T) {
+	h := hdr("x-ratelimit-remaining-requests", "", "x-ratelimit-remaining-requests", "4")
+	info := Parse(h, now)
+	if len(info.Limits) != 1 || info.Limits[0].Remaining != 4 {
+		t.Errorf("got %+v", info.Limits)
+	}
+	if info := Parse(hdr("x-ratelimit-remaining-requests", "n/a"), now); len(info.Limits) != 0 {
+		t.Errorf("got %+v", info.Limits)
+	}
+}
