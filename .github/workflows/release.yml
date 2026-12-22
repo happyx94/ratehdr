@@ -4,12 +4,11 @@ on:
   push:
     tags: ['v*']
 
-permissions:
-  contents: write
-
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@v7
       - uses: actions/setup-go@v7
@@ -26,4 +25,4 @@ jobs:
           if [ -z "$notes" ]; then notes="$(git tag -l --format='%(contents:subject)' "$GITHUB_REF_NAME")"; fi
           gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --notes "$notes" --verify-tag
       - name: Warm the Go module proxy
-        run: GOPROXY=https://proxy.golang.org GOFLAGS=-mod=mod go list -m "github.com/happyx94/ratehdr@${GITHUB_REF_NAME}"
+        run: GOPROXY=https://proxy.golang.org go list -m "github.com/happyx94/ratehdr@${GITHUB_REF_NAME}"

@@ -86,6 +86,9 @@ const (
 	Tokens       Kind = "tokens"
 	InputTokens  Kind = "input_tokens"
 	OutputTokens Kind = "output_tokens"
+	// ConcurrentRequests is the IETF "concurrent-requests" quota unit: a cap
+	// on requests in flight, not a count per window.
+	ConcurrentRequests Kind = "concurrent_requests"
 )
 
 // Limit is one rate limit bucket reported by the server.
@@ -101,7 +104,8 @@ type Limit struct {
 	// Scheme is the header family this limit came from.
 	Scheme Scheme
 
-	Limit     int64
+	// Max is the size of the bucket (x-ratelimit-limit, q, and so on).
+	Max       int64
 	Remaining int64
 	// Used is only sent by some APIs (x-ratelimit-used on GitHub).
 	Used int64
@@ -125,7 +129,8 @@ type Info struct {
 	// Limits is sorted by scheme, then name.
 	Limits []Limit
 	// RetryAfter is the server's requested delay. Only meaningful when
-	// HasRetryAfter is true. A Retry-After date in the past gives 0.
+	// HasRetryAfter is true. A Retry-After date in the past gives 0; a value
+	// too large for time.Duration is clamped to the maximum Duration.
 	RetryAfter    time.Duration
 	HasRetryAfter bool
 }
@@ -169,6 +174,33 @@ func (i Info) WaitFor() (time.Duration, bool) {
 		ok = true
 	}
 	return wait, ok
+}
+
+// WaitForRetry is WaitFor for a response that was already rejected (429 or
+// 503). If WaitFor has no answer, it falls back to the earliest future Reset
+// among all limits: a server that refused the request without saying which
+// bucket is empty (OpenAI often does this) will usually accept it again once
+// the next bucket refills. The bool is false if no limit has a future reset.
+func (i Info) WaitForRetry() (time.Duration, bool) {
+	d, _, ok := i.waitForRetry()
+	return d, ok
+}
+
+// waitForRetry also reports whether the wait was stated by the server
+// (Retry-After or an exhausted bucket) rather than guessed.
+func (i Info) waitForRetry() (d time.Duration, stated, ok bool) {
+	if d, ok := i.WaitFor(); ok {
+		return d, true, true
+	}
+	for _, l := range i.Limits {
+		if l.Reset.IsZero() || !l.Reset.After(i.At) {
+			continue
+		}
+		if w := l.Reset.Sub(i.At); !ok || w < d {
+			d, ok = w, true
+		}
+	}
+	return d, false, ok
 }
 
 func sortLimits(ls []Limit) {

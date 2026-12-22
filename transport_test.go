@@ -349,3 +349,57 @@ func TestSleepCtx(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+func TestTransportZeroWaitBacksOff(t *testing.T) {
+	for _, v := range []string{"0", "Wed, 21 Oct 2015 07:28:00 GMT"} {
+		srv, n, _ := server(t, status(429, "Retry-After", v))
+		fs := &fakeSleep{}
+		resp, err := client(&Transport{sleep: fs.sleep}).Get(srv.URL)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 200 || *n != 2 {
+			t.Fatalf("%q: status %d after %d", v, resp.StatusCode, *n)
+		}
+		if len(fs.waits) != 1 || fs.waits[0] < 250*time.Millisecond || fs.waits[0] > 500*time.Millisecond {
+			t.Errorf("%q: waits = %v, want backoff", v, fs.waits)
+		}
+	}
+}
+
+func TestTransportHugeRetryAfterReturned(t *testing.T) {
+	srv, n, _ := server(t, status(429, "Retry-After", "9223372036.854776"))
+	fs := &fakeSleep{}
+	resp, err := client(&Transport{sleep: fs.sleep}).Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 429 || *n != 1 || len(fs.waits) != 0 {
+		t.Errorf("got %d after %d, waits %v", resp.StatusCode, *n, fs.waits)
+	}
+}
+
+func TestTransportEarliestResetWhenNoneExhausted(t *testing.T) {
+	// OpenAI can return 429 while every remaining count is above zero.
+	srv, _, _ := server(t,
+		status(429, "x-ratelimit-remaining-tokens", "120", "x-ratelimit-reset-tokens", "3s", "x-ratelimit-remaining-requests", "10", "x-ratelimit-reset-requests", "40s"),
+		status(429, "x-ratelimit-remaining-tokens", "120", "x-ratelimit-reset-tokens", "5m0s"),
+	)
+	fs := &fakeSleep{}
+	resp, err := client(&Transport{sleep: fs.sleep, MaxWait: 10 * time.Second}).Get(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != 200 || len(fs.waits) != 2 {
+		t.Fatalf("status %d, waits %v", resp.StatusCode, fs.waits)
+	}
+	if w := fs.waits[0]; w < 3*time.Second || w > 3300*time.Millisecond {
+		t.Errorf("first wait %v, want ~3s", w)
+	}
+	if w := fs.waits[1]; w != 10*time.Second {
+		t.Errorf("second wait %v, want MaxWait", w)
+	}
+}

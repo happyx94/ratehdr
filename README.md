@@ -27,7 +27,7 @@ defer resp.Body.Close()
 
 info := ratehdr.Parse(resp.Header, time.Now())
 for _, l := range info.Limits {
-	fmt.Printf("%s %s: %d of %d left, resets %v\n", info.Source, l.Name, l.Remaining, l.Limit, l.Reset)
+	fmt.Printf("%s %s: %d of %d left, resets %v\n", info.Source, l.Name, l.Remaining, l.Max, l.Reset)
 }
 if tok, ok := info.Find(ratehdr.Tokens); ok && tok.Remaining >= 0 && tok.Remaining < 1000 {
 	// slow down before the server makes you
@@ -37,11 +37,14 @@ if wait, ok := info.WaitFor(); ok {
 }
 ```
 
-`Limit` has `Name`, `Kind` (`requests`, `tokens`, `input_tokens`, `output_tokens`, or the raw unit),
-`Limit`, `Remaining`, `Used`, `Reset` (absolute time) and `Window`. Numbers the server did not send are -1.
+`Limit` has `Name`, `Kind` (`requests`, `tokens`, `input_tokens`, `output_tokens`,
+`concurrent_requests`, or the raw unit), `Max`, `Remaining`, `Used`, `Reset` (absolute time) and
+`Window`. Numbers the server did not send are -1.
 
 `WaitFor` uses `Retry-After` when present, otherwise the latest reset among limits with nothing
 remaining. It returns false when the headers do not say, so you can fall back to your own backoff.
+`WaitForRetry` is for a response that was already a 429 or 503: if `WaitFor` has no answer it uses
+the earliest future reset of any limit, since OpenAI often rejects without showing an empty bucket.
 
 ## Retry
 
@@ -59,10 +62,15 @@ client := &http.Client{
 
 - Retries 429 and 503 by default. Set `RetryOn` to change that (for example GitHub's 403 with
   `x-ratelimit-remaining: 0`).
-- Waits what the headers say, plus up to 10% jitter (at most 1s). With no usable header it backs off
-  exponentially from 500ms, capped at 30s and at `MaxWait`, with jitter.
-- Only retries requests whose body can be replayed: no body, or `GetBody` set. `http.NewRequest` sets
-  `GetBody` for `*bytes.Reader`, `*bytes.Buffer` and `*strings.Reader`, so normal JSON POSTs work.
+- Waits what the headers say (`WaitForRetry`), plus up to 10% jitter (at most 1s). If
+  `Retry-After` or an empty bucket asks for more than `MaxWait`, the response is returned. A wait
+  guessed from the earliest reset is capped at `MaxWait` instead.
+- With no usable header, or a wait of zero, it backs off exponentially from 500ms, capped at 30s and
+  at `MaxWait`, with jitter.
+- Retries any request whose body can be replayed, POST included: no body, or `GetBody` set.
+  `http.NewRequest` sets `GetBody` for `*bytes.Reader`, `*bytes.Buffer` and `*strings.Reader`. If a
+  duplicate POST would be a problem, send an idempotency key, narrow `RetryOn`, or set
+  `MaxRetries: -1`.
 - Stops waiting when the request context is canceled, and does not start a wait that would run past
   the context deadline (you get the 429 back instead).
 - Network errors are passed through untouched.
@@ -85,14 +93,17 @@ client := &http.Client{
 
 - **Reset values without a unit.** A bare number is read by size: 1e12 and up is Unix milliseconds,
   1e9 and up is Unix seconds, anything smaller is seconds from now. 1e9 seconds is September 2001 and
-  1e9 seconds from now is the year 2058, so real values do not overlap. Duration strings, RFC 3339 and
-  HTTP-dates are accepted in any reset header.
+  1e9 seconds from now is the year 2058, so real values do not overlap. Values above 1e14 (Unix ms
+  for the year 5138) are dropped, since they are likely microseconds or nanoseconds. Duration
+  strings, RFC 3339 and HTTP-dates are accepted in any reset header.
+- **Huge waits.** A `Retry-After` too large for `time.Duration` is clamped to the maximum, so
+  `Transport` returns the response instead of retrying.
 - **IETF draft versions.** Draft 12 renamed the `RateLimit` parameters `r`/`t` to `a`/`w`. Both are
   read, because Cloudflare still sends `r`/`t`. Per the draft, a field that is not a valid structured
   field is ignored as a whole. The draft 06 integer form of `RateLimit-Policy` is not parsed; its
   window is taken from `RateLimit-Limit` instead.
-- **Mistral** puts the window in the header name (`x-ratelimit-limit-tokens-minute`) and sends no
-  reset. `Window` is set; `Reset` stays zero.
+- **Mistral** OCR puts the window in the header name (`x-ratelimit-limit-ocr-pages-minute`) and
+  sends no reset. `Window` is set; `Reset` stays zero.
 - **Groq** `-requests` headers count per day and `-tokens` per minute, but the headers do not say so.
 - **Anthropic** rounds token `remaining` to the nearest thousand, so 0 does not always mean empty.
   The undocumented `anthropic-ratelimit-unified-*` headers are skipped.

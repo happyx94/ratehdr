@@ -3,6 +3,7 @@ package ratehdr
 import (
 	"math"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -11,10 +12,18 @@ import (
 // Epoch thresholds for the reset heuristic. 1e9 seconds is 2001-09-09 and
 // 1e12 milliseconds is the same instant, so any real delta is far below the
 // first and any epoch-seconds value is far below the second.
+//
+// epochMillisMax (1e14 ms, about year 5138) is the upper bound. Larger values
+// are most likely microseconds or nanoseconds and are rejected rather than
+// guessed at.
 const (
 	epochSecondsMin = 1e9
 	epochMillisMin  = 1e12
+	epochMillisMax  = 1e14
 )
+
+// maxDuration is used when a server sends a wait too large for time.Duration.
+const maxDuration = time.Duration(math.MaxInt64)
 
 // Parse reads rate limit headers from h. now is the time the response was
 // received; relative values (delta-seconds, durations) are resolved against
@@ -24,10 +33,25 @@ func Parse(h http.Header, now time.Time) Info {
 	info := Info{At: now}
 
 	// Lower-cased name -> first non-empty value, plus joined values for the
-	// structured fields, which may span several lines.
+	// structured fields, which may span several lines. If h holds the same
+	// name under several spellings (only possible when it was built by hand),
+	// the canonical spelling wins, then the others in sorted order.
+	keys := make([]string, 0, len(h))
+	for k := range h {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		ci := keys[i] == http.CanonicalHeaderKey(keys[i])
+		cj := keys[j] == http.CanonicalHeaderKey(keys[j])
+		if ci != cj {
+			return ci
+		}
+		return keys[i] < keys[j]
+	})
 	vals := make(map[string]string, len(h))
 	var rl, rlp []string
-	for k, vs := range h {
+	for _, k := range keys {
+		vs := h[k]
 		lk := strings.ToLower(k)
 		switch lk {
 		case "ratelimit":
@@ -71,8 +95,8 @@ func Parse(h http.Header, now time.Time) Info {
 // https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota
 func parseRetryAfter(info *Info, vals map[string]string, now time.Time) {
 	if v, ok := vals["retry-after-ms"]; ok {
-		if f, err := strconv.ParseFloat(v, 64); err == nil && f >= 0 && !math.IsInf(f, 0) && f < float64(math.MaxInt64)/1e6 {
-			info.RetryAfter = time.Duration(f * float64(time.Millisecond))
+		if f, ok := parsePlainFloat(v); ok {
+			info.RetryAfter = clampDuration(f * float64(time.Millisecond))
 			info.HasRetryAfter = true
 			info.Source |= RetryAfter
 			return
@@ -100,16 +124,40 @@ func parseRetryAfter(info *Info, vals map[string]string, now time.Time) {
 }
 
 // parseSeconds parses a non-negative decimal number of seconds. The spec only
-// allows integers, but fractional values show up in the wild.
+// allows integers, but fractional values show up in the wild. Values too
+// large for time.Duration are clamped to the maximum, so a caller still sees
+// that the server asked for a (very) long wait.
 func parseSeconds(v string) (time.Duration, bool) {
+	f, ok := parsePlainFloat(v)
+	if !ok {
+		return 0, false
+	}
+	return clampDuration(f * float64(time.Second)), true
+}
+
+// parsePlainFloat parses digits with an optional dot. Values too large for
+// float64 come back as +Inf rather than an error.
+func parsePlainFloat(v string) (float64, bool) {
 	if !isPlainNumber(v) {
 		return 0, false
 	}
 	f, err := strconv.ParseFloat(v, 64)
-	if err != nil || f > float64(math.MaxInt64)/1e9 {
+	if err != nil && !math.IsInf(f, 1) {
 		return 0, false
 	}
-	return time.Duration(f * float64(time.Second)), true
+	return f, true
+}
+
+// clampDuration converts ns to a Duration, clamping to [0, maxDuration].
+// float64(math.MaxInt64) rounds up to 2^63, so >= is the right test.
+func clampDuration(ns float64) time.Duration {
+	switch {
+	case math.IsNaN(ns) || ns <= 0:
+		return 0
+	case ns >= float64(math.MaxInt64):
+		return maxDuration
+	}
+	return time.Duration(ns)
 }
 
 func parseCount(v string) int64 {
@@ -131,7 +179,9 @@ func parseCount(v string) int64 {
 //   - Go-style duration strings such as "1s", "6m0s", "20ms" (OpenAI, Groq),
 //   - bare numbers, resolved by size: >= 1e12 is Unix milliseconds
 //     (OpenRouter), >= 1e9 is Unix seconds (GitHub), anything smaller is
-//     seconds from now (IETF, Azure OpenAI).
+//     seconds from now (IETF, Azure OpenAI). Values above 1e14 (Unix ms
+//     for about year 5138) are rejected; they are most likely microseconds
+//     or nanoseconds.
 func parseReset(v string, now time.Time) (time.Time, bool) {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -142,7 +192,7 @@ func parseReset(v string, now time.Time) (time.Time, bool) {
 		case f < 0 || math.IsNaN(f) || math.IsInf(f, 0):
 			return time.Time{}, false
 		case f >= epochMillisMin:
-			if f > 1e17 { // past year 5000, not a timestamp
+			if f > epochMillisMax {
 				return time.Time{}, false
 			}
 			return time.UnixMilli(int64(f)), true
@@ -183,7 +233,7 @@ func isPlainNumber(v string) bool {
 }
 
 func newLimit(name string, kind Kind, s Scheme) Limit {
-	return Limit{Name: name, Kind: kind, Scheme: s, Limit: -1, Remaining: -1, Used: -1}
+	return Limit{Name: name, Kind: kind, Scheme: s, Max: -1, Remaining: -1, Used: -1}
 }
 
 // kindOf maps a bucket name to a Kind.
@@ -197,6 +247,8 @@ func kindOf(name string) Kind {
 		return OutputTokens
 	case strings.Contains(n, "tokens"):
 		return Tokens
+	case n == "concurrent-requests":
+		return ConcurrentRequests
 	case n == "requests" || n == "req" || strings.HasSuffix(n, "-requests") || strings.HasSuffix(n, "-req"):
 		return Requests
 	}
@@ -254,7 +306,7 @@ func buildLimits(groups map[string]*triple, s Scheme, now time.Time) []Limit {
 		l := newLimit(name, kindOf(name), s)
 		l.Window = windowOf(name)
 		if g.limit != "" {
-			l.Limit = parseCount(g.limit)
+			l.Max = parseCount(g.limit)
 		}
 		if g.remaining != "" {
 			l.Remaining = parseCount(g.remaining)
@@ -264,7 +316,7 @@ func buildLimits(groups map[string]*triple, s Scheme, now time.Time) []Limit {
 				l.Reset = t
 			}
 		}
-		if l.Limit < 0 && l.Remaining < 0 && l.Reset.IsZero() {
+		if l.Max < 0 && l.Remaining < 0 && l.Reset.IsZero() {
 			continue
 		}
 		out = append(out, l)
@@ -363,7 +415,7 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 	}
 	l := newLimit(name, Requests, XRateLimit)
 	if hasLim {
-		l.Limit = parseCount(lim)
+		l.Max = parseCount(lim)
 	}
 	if hasRem {
 		l.Remaining = parseCount(rem)
@@ -381,7 +433,7 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 			l.Reset = t
 		}
 	}
-	if l.Limit < 0 && l.Remaining < 0 && l.Used < 0 && l.Reset.IsZero() {
+	if l.Max < 0 && l.Remaining < 0 && l.Used < 0 && l.Reset.IsZero() {
 		return nil
 	}
 	return []Limit{l}
@@ -403,7 +455,7 @@ func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
 	}
 	l := newLimit("default", Requests, IETFLegacy)
 	if hasLim {
-		l.Limit, l.Window = parseLegacyLimit(lim)
+		l.Max, l.Window = parseLegacyLimit(lim)
 	}
 	if hasRem {
 		l.Remaining = parseCount(firstToken(rem))
@@ -413,7 +465,7 @@ func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
 			l.Reset = t
 		}
 	}
-	if l.Limit < 0 && l.Remaining < 0 && l.Reset.IsZero() {
+	if l.Max < 0 && l.Remaining < 0 && l.Reset.IsZero() {
 		return nil
 	}
 	return []Limit{l}
@@ -483,7 +535,9 @@ func parseIETF(rl, rlp []string, now time.Time) []Limit {
 				continue // q is required
 			}
 			l := get(it.value)
-			l.Limit = q
+			l.Max = q
+			// qu is a String in draft 12, but a Token is accepted too on
+			// purpose: some servers send qu=requests unquoted.
 			if qu, ok := it.strParam("qu"); ok && qu != "" {
 				l.Kind = kindOf(qu)
 			}

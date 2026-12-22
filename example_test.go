@@ -21,7 +21,7 @@ func ExampleParse() {
 	info := ratehdr.Parse(h, now)
 	fmt.Println("source:", info.Source)
 	for _, l := range info.Limits {
-		fmt.Printf("%s: %d/%d, resets in %v\n", l.Name, l.Remaining, l.Limit, l.Reset.Sub(now))
+		fmt.Printf("%s: %d/%d, resets in %v\n", l.Name, l.Remaining, l.Max, l.Reset.Sub(now))
 	}
 	wait, ok := info.WaitFor()
 	fmt.Println("wait:", wait, ok)
@@ -46,6 +46,22 @@ func ExampleParse_anthropic() {
 	// Output:
 	// input-tokens 0 true
 	// 12s true
+}
+
+func ExampleInfo_WaitForRetry() {
+	// A 429 where no bucket shows zero left.
+	h := http.Header{}
+	h.Set("x-ratelimit-remaining-requests", "59")
+	h.Set("x-ratelimit-reset-requests", "1s")
+	h.Set("x-ratelimit-remaining-tokens", "120")
+	h.Set("x-ratelimit-reset-tokens", "6m0s")
+
+	info := ratehdr.Parse(h, time.Now())
+	fmt.Println(info.WaitFor())
+	fmt.Println(info.WaitForRetry())
+	// Output:
+	// 0s false
+	// 1s true
 }
 
 func ExampleTransport() {

@@ -3,6 +3,7 @@ package ratehdr
 import (
 	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -18,7 +19,7 @@ func hdr(kv ...string) http.Header {
 }
 
 func lim(name string, kind Kind, s Scheme, limit, remaining int64, reset time.Time, window time.Duration) Limit {
-	return Limit{Name: name, Kind: kind, Scheme: s, Limit: limit, Remaining: remaining, Used: -1, Reset: reset, Window: window}
+	return Limit{Name: name, Kind: kind, Scheme: s, Max: limit, Remaining: remaining, Used: -1, Reset: reset, Window: window}
 }
 
 func after(d time.Duration) time.Time { return now.Add(d) }
@@ -160,7 +161,7 @@ func TestParseProviders(t *testing.T) {
 			source: XRateLimit,
 			limits: []Limit{{
 				Name: "core", Kind: Requests, Scheme: XRateLimit,
-				Limit: 5000, Remaining: 0, Used: 5000, Reset: after(15 * time.Minute),
+				Max: 5000, Remaining: 0, Used: 5000, Reset: after(15 * time.Minute),
 			}},
 		},
 		{
@@ -286,6 +287,10 @@ func TestResetHeuristic(t *testing.T) {
 		{"soon", time.Time{}, false},
 		{"", time.Time{}, false},
 		{"99999999999999999999", time.Time{}, false},
+		{"100000000000000", time.UnixMilli(1e14), true}, // upper cap, year 5138
+		{"100000000000001", time.Time{}, false},
+		{"1797906600000000", time.Time{}, false},    // microseconds
+		{"1797906600000000000", time.Time{}, false}, // nanoseconds
 	}
 	for _, tt := range tests {
 		got, ok := parseReset(tt.in, now)
@@ -313,6 +318,11 @@ func TestRetryAfter(t *testing.T) {
 		{"negative", hdr("Retry-After", "-1"), 0, false},
 		{"garbage", hdr("Retry-After", "later"), 0, false},
 		{"empty", hdr("Retry-After", ""), 0, false},
+		{"overflow", hdr("Retry-After", "9223372036.854776"), maxDuration, true},
+		{"just under max", hdr("Retry-After", "9223372030"), 9223372030 * time.Second, true},
+		{"huge", hdr("Retry-After", strings.Repeat("9", 400)), maxDuration, true},
+		{"huge ms", hdr("retry-after-ms", "9223372036854.776"), maxDuration, true},
+		{"ms exponent rejected", hdr("retry-after-ms", "1e3"), 0, false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -413,6 +423,7 @@ func TestKindOf(t *testing.T) {
 		"fast-input-tokens":      InputTokens,
 		"content-bytes":          Kind("content_bytes"),
 		"images":                 Kind("images"),
+		"concurrent-requests":    ConcurrentRequests,
 	} {
 		if got := kindOf(in); got != want {
 			t.Errorf("kindOf(%q) = %q, want %q", in, got, want)
@@ -451,5 +462,51 @@ func TestEmptyValuesSkipped(t *testing.T) {
 	}
 	if info := Parse(hdr("x-ratelimit-remaining-requests", "n/a"), now); len(info.Limits) != 0 {
 		t.Errorf("got %+v", info.Limits)
+	}
+}
+
+func TestIETFConcurrentRequests(t *testing.T) {
+	info := Parse(hdr("RateLimit-Policy", `"conc";q=10;qu="concurrent-requests"`, "RateLimit", `"conc";a=0`), now)
+	if len(info.Limits) != 1 || info.Limits[0].Kind != ConcurrentRequests || info.Limits[0].Max != 10 {
+		t.Fatalf("got %+v", info.Limits)
+	}
+	if _, ok := info.Find(Requests); ok {
+		t.Error("concurrent-requests should not count as Requests")
+	}
+}
+
+func TestWaitForRetry(t *testing.T) {
+	tests := []struct {
+		name string
+		h    http.Header
+		want time.Duration
+		ok   bool
+	}{
+		{"retry-after wins", hdr("Retry-After", "7", "x-ratelimit-reset-tokens", "2s"), 7 * time.Second, true},
+		{"exhausted wins", hdr("x-ratelimit-remaining-tokens", "0", "x-ratelimit-reset-tokens", "9s", "x-ratelimit-remaining-requests", "5", "x-ratelimit-reset-requests", "1s"), 9 * time.Second, true},
+		{"earliest reset", hdr("x-ratelimit-remaining-tokens", "100", "x-ratelimit-reset-tokens", "6m0s", "x-ratelimit-remaining-requests", "5", "x-ratelimit-reset-requests", "1s"), time.Second, true},
+		{"past resets ignored", hdr("anthropic-ratelimit-requests-remaining", "3", "anthropic-ratelimit-requests-reset", "2026-12-22T02:14:00Z"), 0, false},
+		{"nothing", hdr("Content-Type", "text/plain"), 0, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, ok := Parse(tt.h, now).WaitForRetry()
+			if got != tt.want || ok != tt.ok {
+				t.Errorf("got %v,%v want %v,%v", got, ok, tt.want, tt.ok)
+			}
+		})
+	}
+}
+
+func TestDuplicateKeysDeterministic(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		info := Parse(http.Header{"retry-after": {"9"}, "Retry-After": {"1"}, "RETRY-AFTER": {"5"}}, now)
+		if info.RetryAfter != time.Second {
+			t.Fatalf("canonical key should win, got %v", info.RetryAfter)
+		}
+		info = Parse(http.Header{"retry-after": {"9"}, "RETRY-AFTER": {"5"}}, now)
+		if info.RetryAfter != 5*time.Second {
+			t.Fatalf("sorted order should win, got %v", info.RetryAfter)
+		}
 	}
 }

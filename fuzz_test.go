@@ -17,6 +17,9 @@ func FuzzParse(f *testing.F) {
 		{"RateLimit", `default;a=50;w=30, "daily";a=0;w=3600;c=1`},
 		{"RateLimit-Policy", `burst;q=100;w=60,"daily";q=1000;w=86400;pk=:YWJj:`},
 		{"RateLimit-Limit", "100, 100;w=60"},
+		{"Retry-After", "9223372036.854776"},
+		{"retry-after-ms", "9223372036854.776"},
+		{"x-ratelimit-reset", "1797906600000000"},
 	}
 	for _, s := range seeds {
 		f.Add(s[0], s[1])
@@ -27,7 +30,7 @@ func FuzzParse(f *testing.F) {
 		h["X-Ratelimit-Remaining-Requests"] = []string{"0"}
 		info := Parse(h, now)
 		for _, l := range info.Limits {
-			if l.Limit < -1 || l.Remaining < -1 || l.Used < -1 || l.Window < 0 {
+			if l.Max < -1 || l.Remaining < -1 || l.Used < -1 || l.Window < 0 {
 				t.Fatalf("bad limit %+v", l)
 			}
 			if l.Name == "" {
@@ -39,6 +42,9 @@ func FuzzParse(f *testing.F) {
 		}
 		if d, ok := info.WaitFor(); ok && d < 0 {
 			t.Fatalf("negative wait %v", d)
+		}
+		if d, ok := info.WaitForRetry(); ok && d < 0 {
+			t.Fatalf("negative retry wait %v", d)
 		}
 		_ = info.Source.String()
 	})

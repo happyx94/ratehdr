@@ -17,13 +17,16 @@ const (
 )
 
 // Transport is an http.RoundTripper that retries responses with status 429 or
-// 503, waiting as long as the response headers ask (see Info.WaitFor). When
-// the headers give no wait, it uses capped exponential backoff with jitter.
+// 503, waiting as long as the response headers ask (see Info.WaitForRetry).
+// When the headers give no wait, or say zero, it uses capped exponential
+// backoff with jitter.
 //
-// A request is retried only if its body can be sent again: it has no body or
-// GetBody is set (http.NewRequest sets GetBody for *bytes.Buffer,
-// *bytes.Reader and *strings.Reader bodies). Network errors are returned as
-// is; this type only deals with servers that answered.
+// Any request whose body can be sent again is retried, POST included: it has
+// no body or GetBody is set (http.NewRequest sets GetBody for *bytes.Buffer,
+// *bytes.Reader and *strings.Reader bodies). A 429 or 503 normally means the
+// server did not act on the request, but if a duplicate would hurt, send an
+// idempotency key, narrow RetryOn, or set MaxRetries to -1. Network errors
+// are returned as is; this type only deals with servers that answered.
 //
 // The zero value is ready to use and wraps http.DefaultTransport.
 type Transport struct {
@@ -35,7 +38,8 @@ type Transport struct {
 	MaxRetries int
 
 	// MaxWait caps a single wait. If the server asks for longer, the
-	// response is returned to the caller instead. 0 means DefaultMaxWait.
+	// response is returned to the caller instead. 0 or negative means
+	// DefaultMaxWait.
 	MaxWait time.Duration
 
 	// RetryOn decides whether a response should be retried. nil means
@@ -84,13 +88,17 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 		}
 
 		info := Parse(resp.Header, now())
-		wait, ok := info.WaitFor()
-		if ok {
-			if wait > maxWait {
-				return resp, nil
-			}
+		wait, stated, ok := info.waitForRetry()
+		switch {
+		case ok && stated && wait > maxWait:
+			// The server asked for longer than we are willing to wait.
+			return resp, nil
+		case ok && wait > 0:
 			wait += smallJitter(wait)
-		} else {
+		default:
+			// No usable header, or a wait of zero (Retry-After: 0, a date
+			// or reset already passed). Back off anyway so retries do not
+			// fire back to back.
 			wait = backoff(attempt)
 		}
 		if wait > maxWait {
