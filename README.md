@@ -96,6 +96,9 @@ client := &http.Client{
   1e9 seconds from now is the year 2058, so real values do not overlap. Values above 1e14 (Unix ms
   for the year 5138) are dropped, since they are likely microseconds or nanoseconds. Duration
   strings, RFC 3339 and HTTP-dates are accepted in any reset header.
+- **Two-digit years.** The old RFC 850 date form (`Sunday, 06-Nov-94 08:49:37 GMT`) reads its year
+  the way RFC 9110 asks: the nearest matching year no more than 50 years after `now`. So in 2026,
+  `70` is 2070, not 1970 as `http.ParseTime` would say.
 - **Huge waits.** A `Retry-After` too large for `time.Duration` is clamped to the maximum, so
   `Transport` returns the response instead of retrying.
 - **IETF draft versions.** Draft 12 renamed the `RateLimit` parameters `r`/`t` to `a`/`w`. Both are

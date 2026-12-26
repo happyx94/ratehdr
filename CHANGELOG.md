@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.1.1
+
+- RFC 850 dates (`Sunday, 06-Nov-94 08:49:37 GMT`) in `Retry-After` and reset headers now read the
+  two-digit year the way RFC 9110 asks: the nearest matching year no more than 50 years after the
+  `now` passed to `Parse`. Before, `http.ParseTime`'s fixed 1969 pivot was used, so in 2026 a year
+  like `70` was read as 1970 instead of 2070. The other two date forms are unchanged.
+
 ## v0.1.0
 
 First release.

@@ -112,7 +112,7 @@ func parseRetryAfter(info *Info, vals map[string]string, now time.Time) {
 		info.Source |= RetryAfter
 		return
 	}
-	if t, err := http.ParseTime(v); err == nil {
+	if t, ok := parseHTTPDate(v, now); ok {
 		d := t.Sub(now)
 		if d < 0 {
 			d = 0
@@ -206,7 +206,7 @@ func parseReset(v string, now time.Time) (time.Time, bool) {
 	if t, err := time.Parse(time.RFC3339Nano, v); err == nil {
 		return t, true
 	}
-	if t, err := http.ParseTime(v); err == nil {
+	if t, ok := parseHTTPDate(v, now); ok {
 		return t, true
 	}
 	if d, err := time.ParseDuration(v); err == nil && d >= 0 {
@@ -571,4 +571,71 @@ func parseIETF(rl, rlp []string, now time.Time) []Limit {
 		out = append(out, *byName[k])
 	}
 	return out
+}
+
+// parseHTTPDate parses the three HTTP-date forms of RFC 9110 section 5.6.7,
+// like http.ParseTime, except for the two-digit year of the RFC 850 form.
+// http.ParseTime reads 69-99 as 19xx and 00-68 as 20xx. RFC 9110 says to
+// use the nearest matching year that is not more than 50 years after now,
+// so on 2026-12-22, 22-Dec-76 is 2076 but 01-Jan-77 is 1977.
+//
+// https://www.rfc-editor.org/rfc/rfc9110#section-5.6.7
+func parseHTTPDate(v string, now time.Time) (time.Time, bool) {
+	if t, err := time.Parse(http.TimeFormat, v); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC850, v); err == nil {
+		return rfc850Year(t, now)
+	}
+	if t, err := time.Parse(time.ANSIC, v); err == nil {
+		return t, true
+	}
+	return time.Time{}, false
+}
+
+// rfc850Year moves t, parsed with Go's fixed pivot, to the one year with
+// the same last two digits in (now-50y, now+50y]. It reports false when that
+// year has no such date (29 Feb) or when now is too far out to do the math.
+func rfc850Year(t, now time.Time) (time.Time, bool) {
+	// Work in UTC: time.Parse may put t in time.Local, where rebuilding the
+	// wall clock in another year can shift it by a DST hour. The result is
+	// handed back in t's original location.
+	loc := t.Location()
+	t, now = t.UTC(), now.UTC()
+	ny := now.Year()
+	if ny < -maxYear+100 || ny > maxYear-100 {
+		return time.Time{}, false
+	}
+	low, high := addYears(now, -50), addYears(now, 50)
+	yy := t.Year() % 100 // t.Year() is 1969-2068
+	base := ny - ((ny%100)+100)%100 + yy
+	for _, y := range [...]int{base, base - 100, base + 100} {
+		c := time.Date(y, t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
+		if c.Day() != t.Day() {
+			continue // 29 Feb in a non-leap year
+		}
+		if c.After(low) && !c.After(high) {
+			return c.In(loc), true
+		}
+	}
+	return time.Time{}, false
+}
+
+// maxYear keeps rfc850Year well inside the range time.Time can represent.
+// It is conservative: a now within 100 years of it already skips the date.
+const maxYear = 1_000_000_000
+
+// addYears adds n years to t, moving 29 Feb to 28 Feb in a non-leap year
+// (AddDate would move it to 1 Mar).
+func addYears(t time.Time, n int) time.Time {
+	y, m, d := t.Date()
+	y += n
+	if m == time.February && d == 29 && !isLeap(y) {
+		d = 28
+	}
+	return time.Date(y, m, d, t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), t.Location())
+}
+
+func isLeap(y int) bool {
+	return y%4 == 0 && (y%100 != 0 || y%400 == 0)
 }
