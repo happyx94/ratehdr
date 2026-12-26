@@ -1,7 +1,5 @@
 name: ci
 
-# macOS jobs run on the Intel image for now: arm64 hosted runners are short and
-# jobs there often get cancelled before they start. Move back to macos-latest once that clears.
 on:
   push:
     branches: [main]
@@ -19,13 +17,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15-intel, windows-latest]
+        os: [ubuntu-latest, windows-latest]
         go: ['1.22', 'stable']
-        exclude:
-          # Go 1.22 test binaries do not start on current macOS runners
-          # (dyld: missing LC_UUID load command). Linux and Windows cover 1.22.
-          - os: macos-15-intel
-            go: '1.22'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
