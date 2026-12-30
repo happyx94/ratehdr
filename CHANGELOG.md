@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A draft 06 `RateLimit-Limit` without a window now takes its window from the matching integer
+  quota in `RateLimit-Policy` (#3).
+
 ## v0.5.1
 
 - Transport: a guessed wait from a reset far in the future (year 9999, say) saturated

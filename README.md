@@ -109,8 +109,10 @@ client := &http.Client{
   `Transport` returns the response instead of retrying.
 - **IETF draft versions.** Draft 12 renamed the `RateLimit` parameters `r`/`t` to `a`/`w`. Both are
   read, because Cloudflare still sends `r`/`t`. Per the draft, a field that is not a valid structured
-  field is ignored as a whole. The draft 06 integer form of `RateLimit-Policy` is not parsed; its
-  window is taken from `RateLimit-Limit` instead.
+  field is ignored as a whole. For draft 06, `RateLimit-Limit` supplies the window when it includes
+  one. Otherwise, the parser uses a positive integer `w` from the matching quota in an integer
+  `RateLimit-Policy` list. For example, a limit of `1000` with policy `100;w=60, 1000;w=3600` has
+  a one-hour window.
 - **Mistral** OCR puts the window in the header name (`x-ratelimit-limit-ocr-pages-minute`) and
   sends no reset. `Window` is set; `Reset` stays zero.
 - **Groq** `-requests` headers count per day and `-tokens` per minute, but the headers do not say so.
