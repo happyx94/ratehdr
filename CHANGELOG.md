@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.6.0
 
 - Linear: the per-endpoint request limit now takes its `Name` from `X-RateLimit-Endpoint-Name`
   (`issueCreate`, say). A missing or invalid name, or one that matches another bucket, keeps
