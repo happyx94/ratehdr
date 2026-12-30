@@ -8,7 +8,9 @@ import (
 
 // parseNamed handles x-ratelimit-{name}-{limit,remaining,reset}, where the
 // bucket name comes before the field. Linear sends requests, complexity and
-// endpoint-requests buckets this way, with resets in Unix milliseconds.
+// endpoint-requests buckets this way, with resets in Unix milliseconds. The
+// endpoint-requests bucket takes its name from X-RateLimit-Endpoint-Name when
+// that is a valid name and does not clash with another bucket.
 //
 // Keys whose first part is limit, remaining, reset or used belong to the
 // OpenAI form (x-ratelimit-limit-requests) or the unsuffixed family, so they
@@ -47,7 +49,19 @@ func parseNamed(vals map[string]string, now time.Time) []Limit {
 		}
 		g.set(field, v)
 	}
-	return buildLimits(groups, XRateLimitNamed, now)
+	limits := buildLimits(groups, XRateLimitNamed, now)
+	// Kind and Window come from the bucket, so rename only after buildLimits.
+	// A name that matches another bucket would make Name ambiguous; keep the
+	// default then. Groups are keyed by name, so there is one match at most.
+	if name := vals["x-ratelimit-endpoint-name"]; isLimitName(name) && groups[strings.ToLower(name)] == nil {
+		for i := range limits {
+			if limits[i].Name == "endpoint-requests" {
+				limits[i].Name = name
+				break
+			}
+		}
+	}
+	return limits
 }
 
 // parseDashed handles x-rate-limit-{limit,remaining,reset} and the X API's

@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Linear: the per-endpoint request limit now takes its `Name` from `X-RateLimit-Endpoint-Name`
+  (`issueCreate`, say). A missing or invalid name, or one that matches another bucket, keeps
+  `endpoint-requests`. Code that matched `Name == "endpoint-requests"` should match on `Kind` and
+  `Scheme` instead. By @SuNeK9 in #5, fixes #2.
+
 ## v0.5.1
 
 - Transport: a guessed wait from a reset far in the future (year 9999, say) saturated

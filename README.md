@@ -86,7 +86,7 @@ client := &http.Client{
 | `OpenAI` | `x-ratelimit-{limit,remaining,reset}-{name}` | `1s`, `6m0s`, `20ms`, or seconds | [OpenAI](https://developers.openai.com/api/docs/guides/rate-limits), [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/quota), [Groq](https://console.groq.com/docs/rate-limits), [Mistral](https://docs.mistral.ai/resources/known-limitations) |
 | `Anthropic` | `anthropic-ratelimit-{name}-{limit,remaining,reset}`, `anthropic-priority-*`, `anthropic-fast-*` | RFC 3339 | [Anthropic](https://platform.claude.com/docs/en/api/rate-limits) |
 | `XRateLimit` | `x-ratelimit-{limit,remaining,used,reset,resource}`, plus Discord's `-reset-after` and `-bucket` (and `-global` and `-scope` on a 429, read into `Global` and `Scope`) | Unix s or ms, seconds (`-reset-after`) | [GitHub](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api), [OpenRouter](https://openrouter.ai/docs/api-reference/limits), [Discord](https://docs.discord.com/developers/topics/rate-limits), [Reddit](https://support.reddithelp.com/hc/en-us/articles/16160319875092-Reddit-Data-API-Wiki) |
-| `XRateLimitNamed` | `x-ratelimit-{name}-{limit,remaining,reset}` | Unix ms (Linear), or by size | [Linear](https://linear.app/developers/rate-limiting) |
+| `XRateLimitNamed` | `x-ratelimit-{name}-{limit,remaining,reset}`, plus Linear's `X-RateLimit-Endpoint-Name` | Unix ms (Linear), or by size | [Linear](https://linear.app/developers/rate-limiting#query--and-mutation--specific-request-limits) |
 | `XRateLimitDashed` | `x-rate-limit-{limit,remaining,reset}`, `x-app-limit-24hour-*`, `x-user-limit-24hour-*`, plus Mapbox's `-interval` and Zendesk's bare `x-rate-limit` | Unix s | [X](https://docs.x.com/x-api/fundamentals/rate-limits), [Mapbox](https://docs.mapbox.com/api/), [Zendesk](https://developer.zendesk.com/documentation/api-basics/best-practices/best-practices-for-avoiding-rate-limiting) |
 | `HubSpot` | `X-HubSpot-RateLimit-{Max,Remaining,Interval-Milliseconds}`, `-Daily`, `-Daily-Remaining` | none | [HubSpot](https://developers.hubspot.com/docs/developer-tooling/platform/usage-guidelines) |
 | `Shopify` | `X-Shopify-Shop-Api-Call-Limit` (`32/40`) | none | [Shopify](https://shopify.dev/docs/api/admin-rest/usage/rate-limits) |
@@ -116,9 +116,11 @@ client := &http.Client{
 - **Groq** `-requests` headers count per day and `-tokens` per minute, but the headers do not say so.
 - **Anthropic** rounds token `remaining` to the nearest thousand, so 0 does not always mean empty.
   The undocumented `anthropic-ratelimit-unified-*` headers are skipped.
-- **Linear** sends `requests`, `complexity` and, when one endpoint has its own limit,
-  `endpoint-requests` buckets. `X-RateLimit-Endpoint-Name` and `X-Complexity` are not read. Other
-  APIs that put the bucket name first are read the same way.
+- **Linear** sends `requests` and `complexity` buckets. When an endpoint has its own request limit,
+  `X-RateLimit-Endpoint-Name` supplies its `Name` (for example, `issueCreate`). If the header is
+  missing, invalid or the name of another bucket, the name stays `endpoint-requests`. Valid names
+  contain 1 to 64 ASCII letters, digits, underscores, hyphens or dots. `X-Complexity` is ignored. Other APIs that put the bucket
+  name first are read the same way.
 - **X** gives the per-endpoint window (15 minutes on most endpoints) the name `default` and the posting caps `app-24hour` and
   `user-24hour`. When the daily user cap is spent, `WaitFor` returns the time until it resets, which
   can be hours; `Transport` hands that response back instead of sleeping past `MaxWait`.

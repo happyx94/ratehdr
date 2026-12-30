@@ -59,18 +59,57 @@ func TestLinearEndpointLimit(t *testing.T) {
 		"X-RateLimit-Requests-Limit", "2500",
 		"X-RateLimit-Requests-Remaining", "2400",
 		"X-RateLimit-Requests-Reset", unixMs(time.Hour),
+		"X-RateLimit-Complexity-Remaining", "2999934",
 		"X-RateLimit-Endpoint-Requests-Limit", "10",
 		"X-RateLimit-Endpoint-Requests-Remaining", "0",
 		"X-RateLimit-Endpoint-Requests-Reset", unixMs(30*time.Second),
 		"X-RateLimit-Endpoint-Name", "issueCreate",
 	)
 	info := checkLimits(t, h, RetryAfter|XRateLimitNamed, []Limit{
-		lim("endpoint-requests", Requests, XRateLimitNamed, 10, 0, after(30*time.Second), 0),
+		lim("complexity", Kind("complexity"), XRateLimitNamed, -1, 2999934, time.Time{}, 0),
+		lim("issueCreate", Requests, XRateLimitNamed, 10, 0, after(30*time.Second), 0),
 		lim("requests", Requests, XRateLimitNamed, 2500, 2400, after(time.Hour), 0),
 	})
 	if d, ok := info.WaitFor(); !ok || d != 30*time.Second {
 		t.Errorf("WaitFor = %v, %v", d, ok)
 	}
+}
+
+func TestLinearEndpointNameFallback(t *testing.T) {
+	h := hdr("X-RateLimit-Endpoint-Requests-Remaining", "3")
+	want := []Limit{lim("endpoint-requests", Requests, XRateLimitNamed, -1, 3, time.Time{}, 0)}
+	checkLimits(t, h, XRateLimitNamed, want)
+	for _, name := range []string{"", "has space", "issue/create", strings.Repeat("a", 65)} {
+		h.Set("X-RateLimit-Endpoint-Name", name)
+		checkLimits(t, h, XRateLimitNamed, want)
+	}
+	checkLimits(t, hdr("X-RateLimit-Endpoint-Name", "issueCreate"), 0, nil)
+}
+
+func TestLinearEndpointNameClash(t *testing.T) {
+	// A name equal to another bucket keeps the default so Name stays unique.
+	for _, name := range []string{"requests", "Requests"} {
+		h := hdr(
+			"X-RateLimit-Requests-Remaining", "5",
+			"X-RateLimit-Endpoint-Requests-Remaining", "3",
+			"X-RateLimit-Endpoint-Name", name,
+		)
+		checkLimits(t, h, XRateLimitNamed, []Limit{
+			lim("endpoint-requests", Requests, XRateLimitNamed, -1, 3, time.Time{}, 0),
+			lim("requests", Requests, XRateLimitNamed, -1, 5, time.Time{}, 0),
+		})
+	}
+}
+
+func TestLinearEndpointNameJoined(t *testing.T) {
+	// The endpoint name must not change the kind or imply a window.
+	h := http.Header{
+		"x-ratelimit-endpoint-name":               {" , Tokens-minute, issueCreate"},
+		"X-RATELIMIT-ENDPOINT-REQUESTS-REMAINING": {"3, 2"},
+	}
+	checkLimits(t, h, XRateLimitNamed, []Limit{
+		lim("Tokens-minute", Requests, XRateLimitNamed, -1, 3, time.Time{}, 0),
+	})
 }
 
 func TestNamedLeavesOtherFormsAlone(t *testing.T) {
