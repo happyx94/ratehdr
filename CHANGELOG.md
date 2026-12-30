@@ -6,6 +6,9 @@
   (`issueCreate`, say). A missing or invalid name, or one that matches another bucket, keeps
   `endpoint-requests`. Code that matched `Name == "endpoint-requests"` should match on `Kind` and
   `Scheme` instead. By @SuNeK9 in #5, fixes #2.
+- Draft 06: a `RateLimit-Limit` without a window now takes it from the matching integer quota in
+  `RateLimit-Policy` (`1000` with `100;w=60, 1000;w=3600` gets one hour). Before, `Window` stayed
+  zero. By @Phoenix0531-sudo in #4, fixes #3.
 
 ## v0.5.1
 

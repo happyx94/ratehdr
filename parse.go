@@ -84,8 +84,9 @@ func Parse(h http.Header, now time.Time) Info {
 	parseScope(&info, vals)
 
 	var limits []Limit
-	limits = append(limits, parseIETF(rl, rlp, now)...)
-	limits = append(limits, parseIETFLegacy(vals, now)...)
+	policy := strings.Join(rlp, ", ")
+	limits = append(limits, parseIETF(rl, policy, now)...)
+	limits = append(limits, parseIETFLegacy(vals, policy, now)...)
 	limits = append(limits, parseSuffixed(vals, now)...)
 	limits = append(limits, parseAnthropic(vals, now)...)
 	limits = append(limits, parseXRateLimit(vals, now)...)
@@ -482,7 +483,8 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 // RateLimit-Reset from drafts 00 to 06. Reset is delta-seconds by spec, but
 // the size heuristic is applied because some servers send a timestamp.
 // RateLimit-Limit may carry quota policies ("100, 100;w=60"); the first
-// value is the limit and a matching w parameter gives the window.
+// value is the limit and a matching w parameter gives the window. If that
+// window is absent, a matching quota in RateLimit-Policy can supply it.
 //
 // GitLab adds RateLimit-Name (the throttle), RateLimit-Observed (requests
 // counted in the window) and, on a 429, RateLimit-ResetTime (an HTTP-date).
@@ -493,7 +495,7 @@ func parseXRateLimit(vals map[string]string, now time.Time) []Limit {
 //
 // https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06
 // https://docs.gitlab.com/administration/settings/user_and_ip_rate_limits/
-func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
+func parseIETFLegacy(vals map[string]string, policy string, now time.Time) []Limit {
 	lim, hasLim := vals["ratelimit-limit"]
 	rem, hasRem := vals["ratelimit-remaining"]
 	rst, hasRst := vals["ratelimit-reset"]
@@ -507,6 +509,9 @@ func parseIETFLegacy(vals map[string]string, now time.Time) []Limit {
 	l := newLimit(name, Requests, IETFLegacy)
 	if hasLim {
 		l.Max, l.Window = parseLegacyLimit(lim)
+		if l.Max >= 0 && l.Window == 0 && policy != "" {
+			l.Window = legacyPolicyWindow(policy, l.Max)
+		}
 	}
 	if hasRem {
 		l.Remaining = parseCount(firstToken(rem))
@@ -637,6 +642,32 @@ func parseLegacyLimit(v string) (int64, time.Duration) {
 	return n, 0
 }
 
+// legacyPolicyWindow reads a draft 06 list of integer quotas and returns the
+// window of the quota equal to limit. Quotas with the same limit but different
+// windows leave the window unknown.
+func legacyPolicyWindow(policy string, quota int64) time.Duration {
+	items, err := parseSFList(policy, true)
+	if err != nil {
+		return 0
+	}
+	var win time.Duration
+	for _, it := range items {
+		if it.quota != quota {
+			continue
+		}
+		w, ok := it.intParam("w")
+		if !ok || w <= 0 || w >= math.MaxInt64/int64(time.Second) {
+			continue
+		}
+		d := time.Duration(w) * time.Second
+		if win != 0 && win != d {
+			return 0
+		}
+		win = d
+	}
+	return win
+}
+
 // parseIETF handles the structured RateLimit and RateLimit-Policy fields.
 //
 // Draft 12 uses a (available) and w (effective window) on RateLimit. Drafts 08
@@ -648,8 +679,8 @@ func parseLegacyLimit(v string) (int64, time.Duration) {
 // https://datatracker.ietf.org/doc/draft-ietf-httpapi-ratelimit-headers/
 // https://www.ietf.org/archive/id/draft-ietf-httpapi-ratelimit-headers-12.html
 // https://developers.cloudflare.com/fundamentals/api/reference/limits/
-func parseIETF(rl, rlp []string, now time.Time) []Limit {
-	if len(rl) == 0 && len(rlp) == 0 {
+func parseIETF(rl []string, policy string, now time.Time) []Limit {
+	if len(rl) == 0 && policy == "" {
 		return nil
 	}
 	byName := map[string]*Limit{}
@@ -665,7 +696,7 @@ func parseIETF(rl, rlp []string, now time.Time) []Limit {
 		return &l
 	}
 
-	if items, err := parseSFList(strings.Join(rlp, ", ")); err == nil {
+	if items, err := parseSFList(policy, false); err == nil {
 		for _, it := range items {
 			q, ok := it.intParam("q")
 			if !ok || it.value == "" {
@@ -683,7 +714,7 @@ func parseIETF(rl, rlp []string, now time.Time) []Limit {
 			}
 		}
 	}
-	if items, err := parseSFList(strings.Join(rl, ", ")); err == nil {
+	if items, err := parseSFList(strings.Join(rl, ", "), false); err == nil {
 		for _, it := range items {
 			a, ok := it.intParam("a")
 			if !ok {

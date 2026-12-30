@@ -16,6 +16,7 @@ var errSF = errors.New("ratehdr: malformed structured field")
 
 type sfItem struct {
 	value  string // token or string value of the item
+	quota  int64  // quota for an integer list member
 	params map[string]sfBare
 }
 
@@ -46,12 +47,12 @@ type sfParser struct {
 	i int
 }
 
-func parseSFList(s string) ([]sfItem, error) {
+func parseSFList(s string, integerItems bool) ([]sfItem, error) {
 	p := &sfParser{s: s}
 	p.skipSP()
 	var out []sfItem
 	for p.i < len(p.s) {
-		it, err := p.item()
+		it, err := p.item(integerItems)
 		if err != nil {
 			return nil, err
 		}
@@ -84,16 +85,21 @@ func (p *sfParser) skipOWS() {
 	}
 }
 
-func (p *sfParser) item() (sfItem, error) {
+func (p *sfParser) item(integerItems bool) (sfItem, error) {
 	b, err := p.bare()
 	if err != nil {
 		return sfItem{}, err
 	}
-	if b.kind != 's' && b.kind != 't' {
-		// The draft only allows Tokens or Strings as list members.
+	// Draft 12 only allows Tokens or Strings as list members; the draft 06
+	// RateLimit-Policy is a list of non-negative Integers.
+	if integerItems {
+		if b.kind != 'i' || b.i < 0 {
+			return sfItem{}, errSF
+		}
+	} else if b.kind != 's' && b.kind != 't' {
 		return sfItem{}, errSF
 	}
-	it := sfItem{value: b.s}
+	it := sfItem{value: b.s, quota: b.i}
 	for p.i < len(p.s) && p.s[p.i] == ';' {
 		p.i++
 		p.skipSP()

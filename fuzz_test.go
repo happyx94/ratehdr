@@ -17,6 +17,7 @@ func FuzzParse(f *testing.F) {
 		{"RateLimit", `default;a=50;w=30, "daily";a=0;w=3600;c=1`},
 		{"RateLimit-Policy", `burst;q=100;w=60,"daily";q=1000;w=86400;pk=:YWJj:`},
 		{"RateLimit-Limit", "100, 100;w=60"},
+		{"RateLimit-Policy", "100;w=60, 1000;w=3600;comment=\"x\""},
 		{"Retry-After", "9223372036.854776"},
 		{"retry-after-ms", "9223372036854.776"},
 		{"x-ratelimit-reset", "1797906600000000"},

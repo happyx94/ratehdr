@@ -370,6 +370,63 @@ func TestWaitFor(t *testing.T) {
 	}
 }
 
+func TestIETFLegacyPolicy(t *testing.T) {
+	// https://datatracker.ietf.org/doc/html/draft-ietf-httpapi-ratelimit-headers-06
+	const policy = "100;w=60, 1000;w=3600"
+	for _, tt := range []struct {
+		name, limit, policy string
+		max                 int64
+		window              time.Duration
+	}{
+		{"first quota matches", "100", policy, 100, time.Minute},
+		{"second quota matches", "1000", policy, 1000, time.Hour},
+		{"no quota matches", "200", policy, 200, 0},
+		{"window in limit wins", "100, 100;w=30", policy, 100, 30 * time.Second},
+		{"zero window", "100", "100;w=0", 100, 0},
+		{"negative window", "100", "100;w=-1", 100, 0},
+		{"decimal window", "100", "100;w=60.5", 100, 0},
+		{"decimal quota", "100", "100.0;w=60", 100, 0},
+		{"malformed policy", "100", "100;w=60, 1000;w=", 100, 0},
+		{"mixed policy", "100", `100;w=60, "daily";q=1000;w=86400`, 100, 0},
+		{"string params", "100", `100;w=60;comment="fixed window"`, 100, time.Minute},
+		{"extra params", "12", `12;w=1;burst=1000;policy="leaky bucket"`, 12, time.Second},
+		{"zero quota", "0", "0;w=60", 0, time.Minute},
+		{"same quota same window", "100", "100;w=60, 100;w=60", 100, time.Minute},
+		{"same quota other window", "100", "100;w=1, 100;w=3600", 100, 0},
+		{"huge window", "100", "100;w=999999999999999", 100, 0},
+		{"uppercase key", "100", "100;W=60", 100, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			checkLimits(t, hdr(
+				"RateLimit-Limit", tt.limit,
+				"RateLimit-Remaining", "1",
+				"RateLimit-Reset", "7",
+				"RateLimit-Policy", tt.policy,
+			), IETFLegacy, []Limit{lim("default", Requests, IETFLegacy, tt.max, 1, after(7*time.Second), tt.window)})
+		})
+	}
+}
+
+func TestIETFLegacyPolicyMultipleFieldLines(t *testing.T) {
+	checkLimits(t, hdr(
+		"RateLimit-Limit", "1000",
+		"RateLimit-Policy", "100;w=60",
+		"RateLimit-Policy", "1000;w=3600",
+	), IETFLegacy, []Limit{lim("default", Requests, IETFLegacy, 1000, -1, time.Time{}, time.Hour)})
+}
+
+func TestIETFNamedPolicyWithLegacyTrio(t *testing.T) {
+	checkLimits(t, hdr(
+		"RateLimit-Policy", `"burst";q=100;w=60`,
+		"RateLimit-Limit", "100",
+		"RateLimit-Remaining", "1",
+		"RateLimit-Reset", "7",
+	), IETF|IETFLegacy, []Limit{
+		lim("burst", Requests, IETF, 100, -1, time.Time{}, time.Minute),
+		lim("default", Requests, IETFLegacy, 100, 1, after(7*time.Second), 0),
+	})
+}
+
 func TestIETFMalformedIgnored(t *testing.T) {
 	for _, v := range []string{
 		`"a";r=1,`,
