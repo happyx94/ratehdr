@@ -94,7 +94,15 @@ func (t *Transport) RoundTrip(req *http.Request) (*http.Response, error) {
 			// The server asked for longer than we are willing to wait.
 			return resp, nil
 		case ok && wait > 0:
-			wait += smallJitter(wait)
+			// Cap before adding jitter: a guessed wait from a reset
+			// centuries out saturates time.Duration, and adding jitter
+			// to it would overflow into a negative wait. A wait at or
+			// over maxWait ends up capped to maxWait either way.
+			if wait >= maxWait {
+				wait = maxWait
+			} else {
+				wait += smallJitter(wait)
+			}
 		default:
 			// No usable header, or a wait of zero (Retry-After: 0, a date
 			// or reset already passed). Back off anyway so retries do not
