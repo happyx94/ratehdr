@@ -28,7 +28,7 @@ defer resp.Body.Close()
 
 info := ratehdr.Parse(resp.Header, time.Now())
 for _, l := range info.Limits {
-	fmt.Printf("%s %s: %d of %d left, resets %v\n", info.Source, l.Name, l.Remaining, l.Max, l.Reset)
+	fmt.Printf("%s %s: %d of %d left, resets %v\n", l.Scheme, l.Name, l.Remaining, l.Max, l.Reset)
 }
 if tok, ok := info.Find(ratehdr.Tokens); ok && tok.Remaining >= 0 && tok.Remaining < 1000 {
 	// slow down before the server makes you
@@ -39,7 +39,7 @@ if wait, ok := info.WaitFor(); ok {
 ```
 
 `Limit` has `Name`, `Kind` (`requests`, `tokens`, `input_tokens`, `output_tokens`,
-`concurrent_requests`, or the raw unit), `Max`, `Remaining`, `Used`, `Reset` (absolute time) and
+`concurrent_requests`, or the raw unit), `Scheme`, `Max`, `Remaining`, `Used`, `Reset` (absolute time) and
 `Window`. Numbers the server did not send are -1.
 
 `WaitFor` uses `Retry-After` when present, otherwise the latest reset among limits with nothing
