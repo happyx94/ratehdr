@@ -1,0 +1,49 @@
+name: Bug report
+description: Something doesn't work the way the docs say it should
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you got instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Smallest code that shows it
+      description: "A few lines we can run. Remove tokens, passwords and private hostnames."
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: "ratehdr version"
+      placeholder: e.g. 0.2.0
+    validations:
+      required: true
+  - type: input
+    id: runtime
+    attributes:
+      label: "Go version"
+    validations:
+      required: true
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Linux
+        - macOS
+        - Windows
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error output
+      description: Optional. Paste the full error, with secrets removed.
+      render: text
